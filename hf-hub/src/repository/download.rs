@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use bon::bon;
 use futures::TryStreamExt;
 use futures::stream::{Stream, StreamExt};
-use reqwest::header::IF_NONE_MATCH;
+use reqwest::header::{HeaderMap, IF_NONE_MATCH, LOCATION};
 use serde::Deserialize;
 
 use super::files::{extract_commit_hash, extract_etag, extract_file_size, extract_xet_hash, matches_any_glob};
@@ -26,6 +26,8 @@ use crate::cache::storage as cache;
 use crate::error::{HFError, HFResult};
 use crate::progress::{DownloadEvent, EmitEvent, FileProgress, FileStatus, Progress};
 use crate::{constants, retry};
+
+const MAX_METADATA_REDIRECTS: usize = 10;
 
 /// Internal options struct used by the file download helpers.
 struct DownloadFileParams {
@@ -369,14 +371,7 @@ impl<T: RepoType> HFRepository<T> {
             head_headers.insert(IF_NONE_MATCH, hv);
         }
 
-        let head_response = retry::retry(self.hf_client.retry_config(), || {
-            self.hf_client
-                .no_redirect_client()
-                .head(&url)
-                .headers(head_headers.clone())
-                .send()
-        })
-        .await?;
+        let head_response = head_file_metadata_with_redirects(&self.hf_client, &url, head_headers).await?;
 
         let status = head_response.status();
 
@@ -599,10 +594,7 @@ impl<T: RepoType> HFRepository<T> {
                 let filename = filename.clone();
                 let repo_folder_ref = &repo_folder;
                 async move {
-                    let resp = retry::retry(self.hf_client.retry_config(), || {
-                        self.hf_client.no_redirect_client().head(&url).headers(auth.clone()).send()
-                    })
-                    .await?;
+                    let resp = head_file_metadata_with_redirects(&self.hf_client, &url, auth).await?;
                     // Per-file 404 resilience: write a .no_exist marker and skip
                     // the file rather than aborting the entire snapshot download.
                     // This matches the Python huggingface_hub library behavior.
@@ -880,6 +872,65 @@ async fn download_concurrently<T: RepoType>(
         .buffer_unordered(max_workers)
         .try_collect()
         .await
+}
+
+async fn head_file_metadata_with_redirects(
+    client: &crate::HFClient,
+    url: &str,
+    headers: HeaderMap,
+) -> HFResult<reqwest::Response> {
+    let mut current_url = reqwest::Url::parse(url)?;
+
+    for redirect_count in 0..=MAX_METADATA_REDIRECTS {
+        let response = retry::retry(client.retry_config(), || {
+            client
+                .no_redirect_client()
+                .head(current_url.clone())
+                .headers(headers.clone())
+                .send()
+        })
+        .await?;
+
+        if !should_follow_metadata_redirect(&response) {
+            return Ok(response);
+        }
+
+        if redirect_count == MAX_METADATA_REDIRECTS {
+            return Err(HFError::malformed_response_at(
+                "too many redirects while resolving file metadata",
+                current_url.to_string(),
+            ));
+        }
+
+        let next_url = redirect_location(&response)?;
+        tracing::debug!(
+            from = %current_url,
+            to = %next_url,
+            "following redirect while resolving file metadata"
+        );
+        current_url = next_url;
+    }
+
+    Err(HFError::malformed_response_at("too many redirects while resolving file metadata", url.to_string()))
+}
+
+fn should_follow_metadata_redirect(response: &reqwest::Response) -> bool {
+    response.status().is_redirection()
+        && response.headers().contains_key(LOCATION)
+        && (extract_etag(response).is_none() || extract_commit_hash(response).is_none())
+}
+
+fn redirect_location(response: &reqwest::Response) -> HFResult<reqwest::Url> {
+    let location = response.headers().get(LOCATION).ok_or_else(|| {
+        HFError::malformed_response_at("redirect response missing Location header", response.url().to_string())
+    })?;
+    let location = location.to_str().map_err(|e| {
+        HFError::malformed_response_at(
+            format!("redirect response has invalid Location header: {e}"),
+            response.url().to_string(),
+        )
+    })?;
+    Ok(response.url().join(location)?)
 }
 
 async fn stream_response_to_file_with_progress(
@@ -1248,5 +1299,150 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
                 .maybe_progress(progress)
                 .send(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    use reqwest::header::HeaderMap;
+
+    use super::{extract_etag, head_file_metadata_with_redirects};
+
+    struct TestServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl TestServer {
+        fn spawn(max_requests: usize, handler: fn(&str, &str, &str) -> String) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let thread_requests = Arc::clone(&requests);
+            let thread_base_url = base_url.clone();
+
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(max_requests).flatten() {
+                    handle_connection(stream, &thread_base_url, &thread_requests, handler);
+                }
+            });
+
+            Self { base_url, requests }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{}", self.base_url, path)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn handle_connection(
+        mut stream: TcpStream,
+        base_url: &str,
+        requests: &Arc<Mutex<Vec<String>>>,
+        handler: fn(&str, &str, &str) -> String,
+    ) {
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default();
+        requests.lock().unwrap().push(format!("{method} {path}"));
+
+        let response = handler(method, path, base_url);
+        stream.write_all(response.as_bytes()).unwrap();
+    }
+
+    fn mirror_redirect_handler(method: &str, path: &str, base_url: &str) -> String {
+        match (method, path) {
+            ("HEAD", "/owner/repo/resolve/main/config.json") | ("GET", "/owner/repo/resolve/main/config.json") => {
+                format!(
+                    "HTTP/1.1 308 Permanent Redirect\r\nLocation: {base_url}/redirected/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            }
+            ("HEAD", "/redirected/config.json") => {
+                "HTTP/1.1 200 OK\r\nETag: \"etag-123\"\r\nX-Repo-Commit: 0123456789abcdef0123456789abcdef01234567\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".to_string()
+            }
+            ("GET", "/redirected/config.json") => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world".to_string()
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        }
+    }
+
+    fn metadata_rich_redirect_handler(method: &str, path: &str, base_url: &str) -> String {
+        match (method, path) {
+            ("HEAD", "/owner/repo/resolve/main/model.bin") => {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {base_url}/cdn/model.bin\r\nX-Repo-Commit: fedcba9876543210fedcba9876543210fedcba98\r\nX-Linked-ETag: \"linked-etag\"\r\nX-Linked-Size: 123\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            },
+            _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_file_to_cache_follows_metadata_redirect_without_etag() {
+        let server = TestServer::spawn(4, mirror_redirect_handler);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = crate::HFClient::builder()
+            .endpoint(&server.base_url)
+            .cache_dir(cache_dir.path())
+            .build()
+            .unwrap();
+
+        let path = client
+            .model("owner", "repo")
+            .download_file()
+            .filename("config.json")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), b"hello world");
+        assert_eq!(
+            server.requests(),
+            vec![
+                "HEAD /owner/repo/resolve/main/config.json",
+                "HEAD /redirected/config.json",
+                "GET /owner/repo/resolve/main/config.json",
+                "GET /redirected/config.json",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_head_keeps_redirect_that_already_has_hub_metadata() {
+        let server = TestServer::spawn(1, metadata_rich_redirect_handler);
+        let client = crate::HFClient::builder().endpoint(&server.base_url).build().unwrap();
+
+        let response = head_file_metadata_with_redirects(
+            &client,
+            &server.url("/owner/repo/resolve/main/model.bin"),
+            HeaderMap::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(extract_etag(&response), Some("linked-etag".to_string()));
+        assert_eq!(server.requests(), vec!["HEAD /owner/repo/resolve/main/model.bin"]);
     }
 }
