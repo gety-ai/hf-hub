@@ -260,7 +260,8 @@ impl HFBucket {
         let mut url = Url::parse(&format!("{}/buckets/{}/resolve", self.hf_client.endpoint(), bucket_id))?;
         crate::client::append_path_segments(&mut url, &remote_path)?;
 
-        let headers = self.hf_client.auth_headers();
+        let mut headers = self.hf_client.no_redirect_headers();
+        headers.extend(self.hf_client.auth_headers());
         let response = retry::retry(self.hf_client.retry_config(), || {
             self.hf_client
                 .no_redirect_client()

@@ -4,6 +4,8 @@ use std::time::Duration;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, USER_AGENT};
+#[cfg(not(target_family = "wasm"))]
+use reqwest::header::{COOKIE, HOST, PROXY_AUTHORIZATION, WWW_AUTHENTICATE};
 use tracing::debug;
 use url::Url;
 
@@ -68,11 +70,97 @@ pub fn split_id(id: &str) -> (&str, &str) {
     }
 }
 
-/// Whether a `Location` header value is a relative reference (no scheme, no
-/// host), like `/Snowflake/repo/resolve/main/config.json`. Protocol-relative
-/// URLs (`//host/path`) carry a host and are treated as absolute.
-fn is_relative_location(location: &str) -> bool {
-    Url::parse(location) == Err(url::ParseError::RelativeUrlWithoutBase) && !location.starts_with("//")
+#[cfg(not(target_family = "wasm"))]
+const MAX_FILE_METADATA_REDIRECTS: usize = 10;
+
+#[cfg(not(target_family = "wasm"))]
+const FILE_METADATA_HEADERS: [&str; 4] = [
+    constants::HEADER_X_REPO_COMMIT,
+    constants::HEADER_X_LINKED_ETAG,
+    constants::HEADER_X_LINKED_SIZE,
+    constants::HEADER_X_XET_HASH,
+];
+
+#[cfg(not(target_family = "wasm"))]
+fn has_valid_header(headers: &HeaderMap, name: &str) -> bool {
+    headers.get(name).is_some_and(|value| value.to_str().is_ok())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn has_file_metadata(headers: &HeaderMap) -> bool {
+    has_valid_header(headers, constants::HEADER_X_REPO_COMMIT)
+        && (has_valid_header(headers, constants::HEADER_X_LINKED_ETAG) || has_valid_header(headers, "etag"))
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn collect_file_metadata_headers(metadata_headers: &mut HeaderMap, response_headers: &HeaderMap) {
+    for name in FILE_METADATA_HEADERS {
+        if let Some(value) = response_headers.get(name) {
+            metadata_headers.insert(reqwest::header::HeaderName::from_static(name), value.clone());
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn apply_file_metadata_headers(response: &mut reqwest::Response, metadata_headers: &HeaderMap) {
+    for (name, value) in metadata_headers {
+        if !response.headers().contains_key(name) {
+            response.headers_mut().insert(name.clone(), value.clone());
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn same_origin(left: &Url, right: &Url) -> bool {
+    left.scheme() == right.scheme()
+        && left.host_str() == right.host_str()
+        && left.port_or_known_default() == right.port_or_known_default()
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn remove_sensitive_headers(headers: &mut HeaderMap) {
+    for name in [
+        AUTHORIZATION,
+        COOKIE,
+        PROXY_AUTHORIZATION,
+        WWW_AUTHENTICATE,
+        HOST,
+        reqwest::header::HeaderName::from_static("cookie2"),
+    ] {
+        headers.remove(name);
+    }
+    let sensitive_names: Vec<_> = headers
+        .iter()
+        .filter(|(_, value)| value.is_sensitive())
+        .map(|(name, _)| name.clone())
+        .collect();
+    for name in sensitive_names {
+        headers.remove(name);
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn redirect_location(response: &reqwest::Response) -> HFResult<Url> {
+    let location = response.headers().get(reqwest::header::LOCATION).ok_or_else(|| {
+        HFError::malformed_response_at("redirect response missing Location header", response.url().to_string())
+    })?;
+    let location = location.to_str().map_err(|error| {
+        HFError::malformed_response_at(
+            format!("redirect response has invalid Location header: {error}"),
+            response.url().to_string(),
+        )
+    })?;
+    let next_url = response.url().join(location)?;
+    if !matches!(next_url.scheme(), "http" | "https") {
+        return Err(HFError::malformed_response_at("redirect Location must use HTTP or HTTPS", next_url.to_string()));
+    }
+    if response.url().scheme() == "https" && next_url.scheme() == "http" {
+        return Err(HFError::malformed_response_at(
+            "refusing to follow an HTTPS to HTTP redirect",
+            next_url.to_string(),
+        ));
+    }
+    Ok(next_url)
 }
 
 /// Async client for the Hugging Face Hub API.
@@ -124,6 +212,8 @@ pub(crate) struct HFClientInner {
     // no-redirect client on native targets.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) no_redirect_client: reqwest::Client,
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) no_redirect_default_headers: HeaderMap,
     pub(crate) retry_config: RetryConfig,
     pub(crate) endpoint: String,
     pub(crate) token: Option<String>,
@@ -262,10 +352,10 @@ impl HFClientBuilder {
         };
 
         #[cfg(not(target_family = "wasm"))]
-        let no_redirect_client = reqwest::Client::builder()
-            .default_headers(default_headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let no_redirect_client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build()?;
+
+        #[cfg(not(target_family = "wasm"))]
+        let no_redirect_default_headers = default_headers;
 
         let retry_config = RetryConfig {
             max_attempts: self.retry_max_attempts.unwrap_or(retry::DEFAULT_MAX_ATTEMPTS),
@@ -277,6 +367,8 @@ impl HFClientBuilder {
                 client,
                 #[cfg(not(target_family = "wasm"))]
                 no_redirect_client,
+                #[cfg(not(target_family = "wasm"))]
+                no_redirect_default_headers,
                 retry_config,
                 endpoint: endpoint.trim_end_matches('/').to_string(),
                 token,
@@ -335,6 +427,11 @@ impl HFClient {
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn no_redirect_client(&self) -> &reqwest::Client {
         &self.inner.no_redirect_client
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn no_redirect_headers(&self) -> HeaderMap {
+        self.inner.no_redirect_default_headers.clone()
     }
 
     pub(crate) fn retry_config(&self) -> &RetryConfig {
@@ -411,39 +508,56 @@ impl HFClient {
         format!("{}/api/buckets/{}", self.endpoint(), bucket_id)
     }
 
-    /// Issue a HEAD request via the no-redirect client, manually following
-    /// *relative* redirects (Location without a host).
-    ///
-    /// The Hub 307s to the canonical repo path when a repo id differs in
-    /// casing (e.g. `snowflake/…` → `Snowflake/…`); that response carries no
-    /// ETag, so metadata extraction must happen after following it. Absolute
-    /// redirects (e.g. to the CDN) are returned as-is — their headers already
-    /// carry the linked metadata. Mirrors `huggingface_hub`'s
-    /// `follow_relative_redirects` behavior.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) async fn head_with_relative_redirects(
+    pub(crate) async fn head_file_metadata_with_redirects(
         &self,
         url: &str,
-        headers: &HeaderMap,
+        headers: HeaderMap,
     ) -> HFResult<reqwest::Response> {
-        const MAX_RELATIVE_REDIRECTS: usize = 10;
-        let mut url = Url::parse(url)?;
-        for _ in 0..=MAX_RELATIVE_REDIRECTS {
-            let response = retry::retry(self.retry_config(), || {
-                self.no_redirect_client().head(url.clone()).headers(headers.clone()).send()
+        let mut current_url = Url::parse(url)?;
+        let mut request_headers = self.no_redirect_headers();
+        request_headers.extend(headers);
+        let mut metadata_headers = HeaderMap::new();
+
+        for redirect_count in 0..=MAX_FILE_METADATA_REDIRECTS {
+            let mut response = retry::retry(self.retry_config(), || {
+                self.no_redirect_client()
+                    .head(current_url.clone())
+                    .headers(request_headers.clone())
+                    .send()
             })
             .await?;
-            if response.status().is_redirection()
-                && let Some(location) = response.headers().get(reqwest::header::LOCATION)
-                && let Ok(location) = location.to_str()
-                && is_relative_location(location)
-            {
-                url = url.join(location)?;
-                continue;
+
+            collect_file_metadata_headers(&mut metadata_headers, response.headers());
+            apply_file_metadata_headers(&mut response, &metadata_headers);
+
+            let should_follow = response.status().is_redirection()
+                && response.headers().contains_key(reqwest::header::LOCATION)
+                && !has_file_metadata(response.headers());
+            if !should_follow {
+                return Ok(response);
             }
-            return Ok(response);
+
+            if redirect_count == MAX_FILE_METADATA_REDIRECTS {
+                return Err(HFError::malformed_response_at(
+                    "too many redirects while resolving file metadata",
+                    current_url.to_string(),
+                ));
+            }
+
+            let next_url = redirect_location(&response)?;
+            if !same_origin(&current_url, &next_url) {
+                remove_sensitive_headers(&mut request_headers);
+            }
+            tracing::debug!(
+                from = %current_url,
+                to = %next_url,
+                "following redirect while resolving file metadata"
+            );
+            current_url = next_url;
         }
-        Err(HFError::malformed_response_at("too many relative redirects", url.to_string()))
+
+        Err(HFError::malformed_response_at("too many redirects while resolving file metadata", url.to_string()))
     }
 
     /// Check an HTTP response and map error status codes to HFError variants.
@@ -601,7 +715,7 @@ mod tests {
     use serial_test::serial;
     use url::Url;
 
-    use super::{HFClientBuilder, append_path_segments, encode_ref, is_relative_location, split_id};
+    use super::{HFClientBuilder, append_path_segments, encode_ref, split_id};
 
     #[test]
     fn append_path_segments_encodes_special_chars() {
@@ -664,14 +778,6 @@ mod tests {
     #[test]
     fn encode_ref_encodes_unicode() {
         assert_eq!(encode_ref("ветка"), "%D0%B2%D0%B5%D1%82%D0%BA%D0%B0");
-    }
-
-    #[test]
-    fn is_relative_location_classification() {
-        assert!(is_relative_location("/Snowflake/repo/resolve/main/config.json"));
-        assert!(is_relative_location("relative/path"));
-        assert!(!is_relative_location("https://cdn-lfs.huggingface.co/repos/x"));
-        assert!(!is_relative_location("//cdn-lfs.huggingface.co/repos/x"));
     }
 
     #[test]
