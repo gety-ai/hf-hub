@@ -142,6 +142,10 @@ pub struct HFClientBuilder {
     user_agent: Option<String>,
     headers: Option<HeaderMap>,
     client: Option<reqwest::Client>,
+    // Written on every target so the setter compiles everywhere, but only read on native —
+    // wasm has no separate no-redirect client.
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    no_redirect_client: Option<reqwest::ClientBuilder>,
     cache_dir: Option<std::path::PathBuf>,
     cache_enabled: Option<bool>,
     retry_max_attempts: Option<usize>,
@@ -157,6 +161,7 @@ impl HFClientBuilder {
             user_agent: None,
             headers: None,
             client: None,
+            no_redirect_client: None,
             cache_dir: None,
             cache_enabled: None,
             retry_max_attempts: None,
@@ -177,14 +182,16 @@ impl HFClientBuilder {
         self
     }
 
-    /// Overrides the `User-Agent` header sent with every request.
+    /// Overrides the `User-Agent` header on the clients this builder constructs. Not applied to a
+    /// pre-built [`client`](Self::client), which carries its own headers.
     pub fn user_agent(mut self, user_agent: impl Into<String>) -> Self {
         self.user_agent = Some(user_agent.into());
         self
     }
 
-    /// Merges additional default headers into every request. Ignored when a custom
-    /// [`client`](Self::client) is supplied (configure headers on that client directly).
+    /// Merges additional default headers into the clients this builder constructs. Ignored when a
+    /// pre-built [`client`](Self::client) is supplied (configure headers on that client directly),
+    /// but still applied to a builder supplied via [`no_redirect_client`](Self::no_redirect_client).
     pub fn headers(mut self, headers: HeaderMap) -> Self {
         self.headers = Some(headers);
         self
@@ -193,8 +200,27 @@ impl HFClientBuilder {
     /// Supplies a pre-configured `reqwest::Client`. Retry middleware is still applied on top.
     /// The caller is responsible for any default headers (including `User-Agent`) on this client;
     /// the [`headers`](Self::headers) and [`user_agent`](Self::user_agent) options are ignored.
+    ///
+    /// This covers ordinary requests only. The separate no-redirect client is configured via
+    /// [`no_redirect_client`](Self::no_redirect_client).
     pub fn client(mut self, client: reqwest::Client) -> Self {
         self.client = Some(client);
+        self
+    }
+
+    /// Supplies the transport configuration for the no-redirect client, used by the HEAD requests
+    /// that resolve cached file metadata and native bucket file metadata.
+    ///
+    /// Takes a `reqwest::ClientBuilder` rather than a built `reqwest::Client` because hf-hub must
+    /// keep the final say on the redirect policy: it merges the resolved default headers — the
+    /// supplied builder's own headers survive unless hf-hub sets the same name, `User-Agent`
+    /// included — forces [`reqwest::redirect::Policy::none()`], and then builds.
+    ///
+    /// Independent of [`client`](Self::client); supply both to cover every request path. Ignored on
+    /// WebAssembly targets, where the browser handles redirects and no separate no-redirect client
+    /// exists.
+    pub fn no_redirect_client(mut self, builder: reqwest::ClientBuilder) -> Self {
+        self.no_redirect_client = Some(builder);
         self
     }
 
@@ -262,7 +288,9 @@ impl HFClientBuilder {
         };
 
         #[cfg(not(target_family = "wasm"))]
-        let no_redirect_client = reqwest::Client::builder()
+        let no_redirect_client = self
+            .no_redirect_client
+            .unwrap_or_else(reqwest::Client::builder)
             .default_headers(default_headers)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
@@ -721,6 +749,86 @@ mod tests {
     fn split_id_empty_owner_or_name() {
         assert_eq!(split_id("/name"), ("", "name"));
         assert_eq!(split_id("owner/"), ("owner", ""));
+    }
+
+    // `#[serial]` because `build()` reads env vars that the precedence tests below mutate.
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    #[serial]
+    async fn custom_no_redirect_client_keeps_hf_hub_headers_and_redirect_policy() {
+        use reqwest::header::{HeaderMap, HeaderValue};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            // Closing the listener makes a redirect-policy regression fail fast: reqwest would
+            // open a second connection for `/elsewhere` and otherwise wait on it forever.
+            drop(listener);
+
+            // Stop at the end of the headers: HTTP/1.1 defaults to keep-alive, so reading to EOF
+            // would hang until the client gives up.
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            loop {
+                let read = socket.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+
+            socket
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+
+            request
+        });
+
+        let mut builder_headers = HeaderMap::new();
+        builder_headers.insert("x-builder-header", HeaderValue::from_static("preserved"));
+
+        let user_agent = format!("hf-hub/{}", env!("CARGO_PKG_VERSION"));
+        let client = HFClientBuilder::new()
+            .user_agent(user_agent.clone())
+            .no_redirect_client(
+                reqwest::Client::builder()
+                    .no_proxy()
+                    .default_headers(builder_headers)
+                    .redirect(reqwest::redirect::Policy::limited(1)),
+            )
+            .build()
+            .unwrap();
+
+        let response = client
+            .no_redirect_client()
+            .head(format!("http://{address}/resource"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+
+        let request = String::from_utf8(server.await.unwrap()).unwrap();
+        assert!(request.starts_with("HEAD /resource HTTP/1.1\r\n"));
+
+        let sent_header = |name: &str, value: &str| {
+            request
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .any(|(key, sent)| key.eq_ignore_ascii_case(name) && sent.trim() == value)
+        };
+        assert!(sent_header("user-agent", &user_agent));
+        assert!(sent_header("x-builder-header", "preserved"));
     }
 
     #[test]

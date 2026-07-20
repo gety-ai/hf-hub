@@ -7,6 +7,7 @@ autoexamples = false
 
 [dependencies]
 hf-hub = { path = "../hf-hub" }
+reqwest = "0.13"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util"] }
 futures = "0.3"
 tempfile = "3"
@@ -62,6 +63,10 @@ path = "buckets.rs"
 [[example]]
 name = "diff"
 path = "diff.rs"
+
+[[example]]
+name = "custom_client"
+path = "custom_client.rs"
 
 [[example]]
 name = "blocking_read"

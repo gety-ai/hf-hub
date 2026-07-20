@@ -244,6 +244,41 @@ Set `HF_HUB_DISABLE_IMPLICIT_TOKEN` to any non-empty value to disable automatic 
 | `HF_HUB_DISABLE_IMPLICIT_TOKEN` | Disable automatic token loading                        |
 | `HF_HUB_USER_AGENT_ORIGIN`      | Custom User-Agent origin string                        |
 
+### Custom HTTP transport
+
+To control proxies, TLS, timeouts, or connection pooling, supply your own `reqwest`
+configuration. hf-hub keeps **two** clients, so cover both to reach every request path:
+`client()` handles ordinary requests, while `no_redirect_client()` handles the HEAD requests that
+resolve cached file metadata and native bucket file metadata, which must not follow redirects.
+
+```rust
+use std::time::Duration;
+
+use hf_hub::HFClient;
+
+// `reqwest::ClientBuilder` is consumed by `build()` and is not `Clone`.
+fn transport() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+}
+
+let client = HFClient::builder()
+    .client(transport().user_agent("my-app/1.0").build()?)
+    .no_redirect_client(transport())
+    .build()?;
+```
+
+`no_redirect_client()` takes a builder rather than a built client because hf-hub keeps the
+final say on the redirect policy: it merges its resolved default headers — your own headers
+survive unless hf-hub sets the same name, `User-Agent` included — forces
+`redirect::Policy::none()`, and then builds. Consequently `headers()` and `user_agent()` apply
+to the no-redirect client but not to a pre-built `client()`, which carries its own headers.
+
+Both options require a direct dependency on `reqwest` 0.13. On `wasm32`,
+`no_redirect_client()` is accepted and ignored — the browser handles redirects. See
+[`examples/custom_client.rs`](examples/custom_client.rs).
+
 ## Error Handling
 
 All fallible operations return `Result<T, HFError>`. The `HFError` enum provides structured variants for common failure modes:
