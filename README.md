@@ -270,10 +270,13 @@ let client = HFClient::builder()
 ```
 
 `no_redirect_client()` takes a builder rather than a built client because hf-hub keeps the
-final say on the redirect policy: it merges its resolved default headers — your own headers
-survive unless hf-hub sets the same name, `User-Agent` included — forces
-`redirect::Policy::none()`, and then builds. Consequently `headers()` and `user_agent()` apply
-to the no-redirect client but not to a pre-built `client()`, which carries its own headers.
+final say on the redirect policy: it forces `redirect::Policy::none()` and then builds, so
+metadata redirects are followed one hop at a time under hf-hub's own rules.
+
+Your builder's default headers are kept as-is and sent on every hop, cross-origin ones
+included. hf-hub's own `headers()` and `user_agent()` are attached per-request instead of as
+client defaults, precisely so that a redirect leaving the original origin can drop the
+sensitive ones. Neither applies to a pre-built `client()`, which carries its own headers.
 
 Both options require a direct dependency on `reqwest` 0.13. On `wasm32`,
 `no_redirect_client()` is accepted and ignored — the browser handles redirects. See

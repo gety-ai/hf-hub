@@ -455,7 +455,7 @@ impl<T: RepoType> HFRepository<T> {
             head_headers.insert(IF_NONE_MATCH, hv);
         }
 
-        let head_response = self.hf_client.head_with_relative_redirects(&url, &head_headers).await?;
+        let head_response = self.hf_client.head_file_metadata_with_redirects(&url, head_headers).await?;
 
         let status = head_response.status();
 
@@ -684,7 +684,7 @@ impl<T: RepoType> HFRepository<T> {
                     let url = self
                         .hf_client
                         .download_url(self.repo_type.url_prefix(), repo_path_ref, commit_hash_ref, &filename)?;
-                    let resp = self.hf_client.head_with_relative_redirects(&url, &auth).await?;
+                    let resp = self.hf_client.head_file_metadata_with_redirects(&url, auth).await?;
                     // Per-file 404 resilience: write a .no_exist marker and skip
                     // the file rather than aborting the entire snapshot download.
                     // This matches the Python huggingface_hub library behavior.
@@ -1399,5 +1399,238 @@ impl<T: RepoType> crate::blocking::HFRepositorySync<T> {
                 .maybe_progress(progress)
                 .send(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::{BufRead, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::{Arc, Mutex};
+
+    use reqwest::header::{COOKIE, HeaderMap, HeaderValue};
+
+    use super::{extract_commit_hash, extract_etag};
+
+    #[derive(Clone, Debug)]
+    struct TestRequest {
+        request_line: String,
+        headers: HashMap<String, String>,
+    }
+
+    impl TestRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.get(&name.to_ascii_lowercase()).map(String::as_str)
+        }
+    }
+
+    struct TestServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<TestRequest>>>,
+    }
+
+    impl TestServer {
+        fn spawn<F>(max_requests: usize, handler: F) -> Self
+        where
+            F: Fn(&str, &str, &str) -> String + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let thread_requests = Arc::clone(&requests);
+            let thread_base_url = base_url.clone();
+            let handler = Arc::new(handler);
+
+            std::thread::spawn(move || {
+                for stream in listener.incoming().take(max_requests).flatten() {
+                    handle_connection(stream, &thread_base_url, &thread_requests, handler.as_ref());
+                }
+            });
+
+            Self { base_url, requests }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("{}{}", self.base_url, path)
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|request| request.request_line.clone())
+                .collect()
+        }
+
+        fn recorded_requests(&self) -> Vec<TestRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    fn handle_connection(
+        mut stream: TcpStream,
+        base_url: &str,
+        requests: &Arc<Mutex<Vec<TestRequest>>>,
+        handler: &(dyn Fn(&str, &str, &str) -> String + Send + Sync),
+    ) {
+        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default();
+        let path = parts.next().unwrap_or_default();
+        requests.lock().unwrap().push(TestRequest {
+            request_line: format!("{method} {path}"),
+            headers,
+        });
+
+        let response = handler(method, path, base_url);
+        stream.write_all(response.as_bytes()).unwrap();
+    }
+
+    fn mirror_redirect_handler(method: &str, path: &str, base_url: &str) -> String {
+        match (method, path) {
+            ("HEAD", "/owner/repo/resolve/main/config.json") | ("GET", "/owner/repo/resolve/main/config.json") => {
+                format!(
+                    "HTTP/1.1 308 Permanent Redirect\r\nLocation: {base_url}/redirected/config.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            }
+            ("HEAD", "/redirected/config.json") => {
+                "HTTP/1.1 200 OK\r\nETag: \"etag-123\"\r\nX-Repo-Commit: 0123456789abcdef0123456789abcdef01234567\r\nContent-Length: 11\r\nConnection: close\r\n\r\n".to_string()
+            }
+            ("GET", "/redirected/config.json") => {
+                "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world".to_string()
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        }
+    }
+
+    fn metadata_rich_redirect_handler(method: &str, path: &str, base_url: &str) -> String {
+        match (method, path) {
+            ("HEAD", "/owner/repo/resolve/main/model.bin") => {
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {base_url}/cdn/model.bin\r\nX-Repo-Commit: fedcba9876543210fedcba9876543210fedcba98\r\nX-Linked-ETag: \"linked-etag\"\r\nX-Linked-Size: 123\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            },
+            _ => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn download_file_to_cache_follows_metadata_redirect_without_etag() {
+        let server = TestServer::spawn(4, mirror_redirect_handler);
+        let cache_dir = tempfile::tempdir().unwrap();
+        let client = crate::HFClient::builder()
+            .endpoint(&server.base_url)
+            .cache_dir(cache_dir.path())
+            .token("same-origin-token")
+            .build()
+            .unwrap();
+
+        let path = client
+            .model("owner", "repo")
+            .download_file()
+            .filename("config.json")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), b"hello world");
+        assert_eq!(
+            server.requests(),
+            vec![
+                "HEAD /owner/repo/resolve/main/config.json",
+                "HEAD /redirected/config.json",
+                "GET /owner/repo/resolve/main/config.json",
+                "GET /redirected/config.json",
+            ]
+        );
+        assert!(
+            server
+                .recorded_requests()
+                .iter()
+                .all(|request| request.header("authorization") == Some("Bearer same-origin-token"))
+        );
+    }
+
+    #[tokio::test]
+    async fn metadata_head_keeps_redirect_that_already_has_hub_metadata() {
+        let server = TestServer::spawn(1, metadata_rich_redirect_handler);
+        let client = crate::HFClient::builder().endpoint(&server.base_url).build().unwrap();
+
+        let response = client
+            .head_file_metadata_with_redirects(&server.url("/owner/repo/resolve/main/model.bin"), HeaderMap::new())
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(extract_etag(&response), Some("linked-etag".to_string()));
+        assert_eq!(server.requests(), vec!["HEAD /owner/repo/resolve/main/model.bin"]);
+    }
+
+    #[tokio::test]
+    async fn metadata_head_strips_sensitive_headers_and_merges_metadata_across_origins() {
+        let target_server = TestServer::spawn(1, |method, path, _| match (method, path) {
+            ("HEAD", "/objects/config.json") => {
+                "HTTP/1.1 200 OK\r\nETag: \"target-etag\"\r\nContent-Length: 11\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            },
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        });
+        let target_url = target_server.url("/objects/config.json");
+        let source_server = TestServer::spawn(1, move |method, path, _| match (method, path) {
+            ("HEAD", "/owner/repo/resolve/main/config.json") => format!(
+                "HTTP/1.1 302 Found\r\nLocation: {target_url}\r\nX-Repo-Commit: 0123456789abcdef0123456789abcdef01234567\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        });
+
+        let mut default_headers = HeaderMap::new();
+        default_headers.insert(COOKIE, HeaderValue::from_static("session=secret"));
+        let mut api_key = HeaderValue::from_static("api-key-secret");
+        api_key.set_sensitive(true);
+        default_headers.insert("x-api-key", api_key);
+        let client = crate::HFClient::builder()
+            .endpoint(&source_server.base_url)
+            .token("hf-secret")
+            .headers(default_headers)
+            .build()
+            .unwrap();
+
+        let response = client
+            .head_file_metadata_with_redirects(
+                &source_server.url("/owner/repo/resolve/main/config.json"),
+                client.auth_headers(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(extract_etag(&response).as_deref(), Some("target-etag"));
+        assert_eq!(extract_commit_hash(&response).as_deref(), Some("0123456789abcdef0123456789abcdef01234567"));
+
+        let source_request = source_server.recorded_requests().into_iter().next().unwrap();
+        assert_eq!(source_request.header("authorization"), Some("Bearer hf-secret"));
+        assert_eq!(source_request.header("cookie"), Some("session=secret"));
+        assert_eq!(source_request.header("x-api-key"), Some("api-key-secret"));
+
+        let target_request = target_server.recorded_requests().into_iter().next().unwrap();
+        assert_eq!(target_request.header("authorization"), None);
+        assert_eq!(target_request.header("cookie"), None);
+        assert_eq!(target_request.header("x-api-key"), None);
     }
 }

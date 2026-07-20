@@ -72,13 +72,13 @@ pub(crate) async fn create_pointer_symlink(
     if let Some(parent) = pointer.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let blob = blob_path(cache_dir, repo_folder, etag);
-    let pointer_parent = pointer.parent().unwrap();
-    let relative = pathdiff::diff_paths(&blob, pointer_parent).unwrap_or(blob);
     let _ = std::fs::remove_file(&pointer);
 
     #[cfg(not(windows))]
     {
+        let blob = blob_path(cache_dir, repo_folder, etag);
+        let pointer_parent = pointer.parent().unwrap();
+        let relative = pathdiff::diff_paths(&blob, pointer_parent).unwrap_or(blob);
         match std::os::unix::fs::symlink(&relative, &pointer) {
             Ok(()) => {},
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
@@ -87,7 +87,7 @@ pub(crate) async fn create_pointer_symlink(
     }
     #[cfg(windows)]
     {
-        match std::fs::copy(&blob_path(cache_dir, repo_folder, etag), &pointer) {
+        match std::fs::copy(blob_path(cache_dir, repo_folder, etag), &pointer) {
             Ok(_) => {},
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {},
             Err(e) => return Err(e.into()),
@@ -337,10 +337,11 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        acquire_lock, blob_path, create_pointer_symlink, is_commit_hash, lock_path, no_exist_path,
-        parse_repo_folder_name, read_commit_refs, read_ref, ref_path, repo_folder_name, scan_cache_dir, snapshot_path,
-        write_ref,
+        acquire_lock, blob_path, is_commit_hash, lock_path, no_exist_path, parse_repo_folder_name, read_ref, ref_path,
+        repo_folder_name, scan_cache_dir, snapshot_path, write_ref,
     };
+    #[cfg(not(windows))]
+    use super::{create_pointer_symlink, read_commit_refs};
 
     #[test]
     fn test_repo_folder_name_model_with_org() {
