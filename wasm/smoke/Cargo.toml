@@ -21,3 +21,8 @@ futures-util = "0.3"
 # accessed from a different thread than the one that constructed it. See
 # `JsProgressHandler` in `src/lib.rs`.
 send_wrapper = "0.6"
+
+# Mirrors the workspace root: Cargo ignores `[patch]` outside the manifest of the crate being
+# built, so this standalone crate has to repeat it to link the same hf-xet.
+[patch.crates-io]
+hf-xet = { git = "https://github.com/gety-ai/xet-core", rev = "bde8375a31651aa1e6379d34a8f5076ef1093b71" }

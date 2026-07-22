@@ -244,6 +244,43 @@ Set `HF_HUB_DISABLE_IMPLICIT_TOKEN` to any non-empty value to disable automatic 
 | `HF_HUB_DISABLE_IMPLICIT_TOKEN` | Disable automatic token loading                        |
 | `HF_HUB_USER_AGENT_ORIGIN`      | Custom User-Agent origin string                        |
 
+### Proxy and timeouts
+
+```rust,no_run
+use std::time::Duration;
+use hf_hub::HFClient;
+
+let client = HFClient::builder()
+    .proxy_url("http://127.0.0.1:10808")
+    .connect_timeout(Duration::from_secs(10))
+    .read_timeout(Duration::from_secs(30))
+    .build()?;
+# Ok::<(), hf_hub::HFError>(())
+```
+
+`proxy_url` covers every HTTP path at once: Hub API calls, file transfers, the internal
+no-redirect client that resolves file metadata, and Xet CAS transfers. `http://`, `https://`,
+and — with the `socks` feature — `socks5://` and `socks5h://` are accepted, credentials may be
+embedded, and a scheme-less value is read as `http://`. Setting it disables reqwest's system
+proxy detection, so `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` no longer apply to
+that client. Leave it unset to keep following those variables.
+
+`connect_timeout` bounds connection setup; `read_timeout` bounds the gap *between* reads once a
+response is streaming, so a slow but progressing download is never cut off — only a stalled one
+is. There is deliberately no total-request timeout. Both apply to hf-hub's own requests and to
+Xet transfers, replacing the Xet defaults (60s and 300s) that `HF_XET_CLIENT_CONNECT_TIMEOUT` and
+`HF_XET_CLIENT_READ_TIMEOUT` otherwise control.
+
+All three are ignored for a client supplied via `HFClientBuilder::client()` — configure that one
+yourself — and on WebAssembly targets, where the browser owns request routing.
+
+Proxying Xet transfers relies on `XetConfig`'s `client.proxy_url`, which the published `hf-xet`
+does not carry; the workspace manifest patches `hf-xet` to a build that does. Anything depending
+on this crate must repeat that `[patch.crates-io]` entry — Cargo ignores `[patch]` outside the
+root manifest — or `build()` fails with `HFError::InvalidParameter` whenever `proxy_url` is set.
+
+See `examples/proxy.rs`.
+
 ## Error Handling
 
 All fallible operations return `Result<T, HFError>`. The `HFError` enum provides structured variants for common failure modes:

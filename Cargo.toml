@@ -5,3 +5,10 @@ resolver = "2"
 
 [profile.bench]
 debug = true
+
+# `HFClientBuilder::proxy_url` routes Xet CAS traffic through `XetConfig`'s `client.proxy_url`,
+# which the published hf-xet does not have — this fork adds it. Cargo ignores `[patch]` sections
+# outside the root manifest of the crate being built, so anything depending on hf-hub has to
+# repeat these two lines to keep proxied Xet transfers working. Drop once upstreamed.
+[patch.crates-io]
+hf-xet = { git = "https://github.com/gety-ai/xet-core", rev = "bde8375a31651aa1e6379d34a8f5076ef1093b71" }

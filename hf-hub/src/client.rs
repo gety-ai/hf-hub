@@ -129,6 +129,7 @@ pub(crate) struct HFClientInner {
     pub(crate) token: Option<String>,
     pub(crate) cache_dir: std::path::PathBuf,
     pub(crate) cache_enabled: bool,
+    pub(crate) xet_config: xet::xet_session::XetConfig,
     pub(crate) xet_state: std::sync::Mutex<crate::xet::XetState>,
 }
 
@@ -142,6 +143,9 @@ pub struct HFClientBuilder {
     user_agent: Option<String>,
     headers: Option<HeaderMap>,
     client: Option<reqwest::Client>,
+    proxy_url: Option<String>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
     cache_dir: Option<std::path::PathBuf>,
     cache_enabled: Option<bool>,
     retry_max_attempts: Option<usize>,
@@ -157,6 +161,9 @@ impl HFClientBuilder {
             user_agent: None,
             headers: None,
             client: None,
+            proxy_url: None,
+            connect_timeout: None,
+            read_timeout: None,
             cache_dir: None,
             cache_enabled: None,
             retry_max_attempts: None,
@@ -198,6 +205,50 @@ impl HFClientBuilder {
         self
     }
 
+    /// Routes every request through the given proxy: Hub API calls, file downloads and uploads,
+    /// the internal no-redirect client that resolves file metadata, and Xet CAS transfers.
+    ///
+    /// Accepts `http://`, `https://`, and — with the `socks` feature — `socks5://` and
+    /// `socks5h://`. Credentials may be embedded (`http://user:pass@host:port`); a value without
+    /// a scheme is read as `http://`. Setting this disables reqwest's system proxy detection, so
+    /// `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` are all bypassed for this client.
+    ///
+    /// Not applied to a pre-built [`client`](Self::client) — configure the proxy on that client
+    /// directly; the clients hf-hub builds itself still get it. Ignored on WebAssembly targets,
+    /// where the browser decides how requests leave the page.
+    ///
+    /// Routing Xet transfers requires an `hf-xet` build that supports `client.proxy_url`;
+    /// [`build`](Self::build) fails with [`HFError::InvalidParameter`] against one that does not.
+    pub fn proxy_url(mut self, url: impl Into<String>) -> Self {
+        self.proxy_url = Some(url.into());
+        self
+    }
+
+    /// Caps the time allowed to establish a TCP connection, for both hf-hub's own requests and
+    /// Xet CAS transfers (default: no limit for hf-hub, 60s for Xet).
+    ///
+    /// Applies only to connection setup, never to the transfer that follows. Not applied to a
+    /// pre-built [`client`](Self::client); ignored on WebAssembly targets.
+    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = Some(timeout);
+        self
+    }
+
+    /// Caps the time allowed *between* reads once a response is streaming, for both hf-hub's own
+    /// requests and Xet CAS transfers (default: no limit for hf-hub, 300s for Xet).
+    ///
+    /// The clock resets on every chunk received, so a slow but progressing download is never cut
+    /// off — only a stalled one is. There is deliberately no total-request timeout: a large file
+    /// download is expected to run for as long as it takes. Not applied to a pre-built
+    /// [`client`](Self::client); ignored on WebAssembly targets.
+    ///
+    /// Xet shard uploads are exempt on the Xet side — server-side processing time there scales
+    /// with the file count and is not bounded by this value.
+    pub fn read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = Some(timeout);
+        self
+    }
+
     /// Sets the local cache directory. Defaults to `HF_HUB_CACHE` → `$HF_HOME/hub` →
     /// `~/.cache/huggingface/hub`.
     pub fn cache_dir(mut self, path: impl Into<std::path::PathBuf>) -> Self {
@@ -227,9 +278,15 @@ impl HFClientBuilder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the endpoint URL is not a valid URL or if the `reqwest` client
-    /// cannot be constructed (e.g., an invalid `User-Agent` string was provided).
+    /// Returns an error if the endpoint URL is not a valid URL, if the `reqwest` client cannot be
+    /// constructed (e.g., an invalid `User-Agent` string or an unparseable
+    /// [`proxy_url`](Self::proxy_url) was provided), or if the linked `hf-xet` rejects the
+    /// resolved Xet configuration.
     pub fn build(self) -> HFResult<HFClient> {
+        let proxy_url = self.proxy_url;
+        let connect_timeout = self.connect_timeout;
+        let read_timeout = self.read_timeout;
+
         let endpoint = self
             .endpoint
             .or_else(|| std::env::var(constants::HF_ENDPOINT).ok())
@@ -258,19 +315,30 @@ impl HFClientBuilder {
 
         let client = match self.client {
             Some(c) => c,
-            None => reqwest::Client::builder().default_headers(default_headers.clone()).build()?,
+            None => {
+                let builder = reqwest::Client::builder().default_headers(default_headers.clone());
+                #[cfg(not(target_family = "wasm"))]
+                let builder = apply_transport_options(builder, proxy_url.as_deref(), connect_timeout, read_timeout)?;
+                builder.build()?
+            },
         };
 
         #[cfg(not(target_family = "wasm"))]
-        let no_redirect_client = reqwest::Client::builder()
-            .default_headers(default_headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+        let no_redirect_client = apply_transport_options(
+            reqwest::Client::builder().default_headers(default_headers),
+            proxy_url.as_deref(),
+            connect_timeout,
+            read_timeout,
+        )?
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
 
         let retry_config = RetryConfig {
             max_attempts: self.retry_max_attempts.unwrap_or(retry::DEFAULT_MAX_ATTEMPTS),
             base_delay: self.retry_base_delay.unwrap_or(retry::DEFAULT_BASE_DELAY),
         };
+
+        let xet_config = resolve_xet_config(proxy_url.as_deref(), connect_timeout, read_timeout)?;
 
         Ok(HFClient {
             inner: Arc::new(HFClientInner {
@@ -282,6 +350,7 @@ impl HFClientBuilder {
                 token,
                 cache_dir,
                 cache_enabled: self.cache_enabled.unwrap_or(true),
+                xet_config,
                 xet_state: std::sync::Mutex::new(crate::xet::XetState::default()),
             }),
         })
@@ -310,6 +379,85 @@ impl Default for HFClientBuilder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Applies the proxy and timeout options to a `reqwest` client builder.
+///
+/// The proxy URL is kept out of the error message: it may embed credentials, and build errors
+/// commonly end up in logs.
+#[cfg(not(target_family = "wasm"))]
+fn apply_transport_options(
+    mut builder: reqwest::ClientBuilder,
+    proxy_url: Option<&str>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> HFResult<reqwest::ClientBuilder> {
+    if let Some(url) = proxy_url {
+        let proxy = reqwest::Proxy::all(url)
+            .map_err(|e| HFError::InvalidParameter(format!("proxy url could not be parsed: {e}")))?;
+        builder = builder.proxy(proxy);
+    }
+    if let Some(timeout) = connect_timeout {
+        builder = builder.connect_timeout(timeout);
+    }
+    if let Some(timeout) = read_timeout {
+        builder = builder.read_timeout(timeout);
+    }
+    Ok(builder)
+}
+
+/// Renders a `Duration` in the humantime form `XetConfig`'s string setters parse, in units fine
+/// enough that a sub-millisecond value does not round down to zero.
+fn xet_duration_string(timeout: Duration) -> String {
+    format!("{}us", timeout.as_micros())
+}
+
+/// Resolves the [`xet::xet_session::XetConfig`] every [`xet::xet_session::XetSession`] this client
+/// creates is built from.
+///
+/// Starts from the environment-derived defaults (`HF_XET_*`) so the explicit options set here take
+/// precedence over them.
+fn resolve_xet_config(
+    proxy_url: Option<&str>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+) -> HFResult<xet::xet_session::XetConfig> {
+    #[cfg_attr(not(target_family = "wasm"), allow(unused_mut))]
+    let mut config = xet::xet_session::XetConfig::new();
+
+    // Cap transfer concurrency on wasm to avoid exhausting linear memory.
+    #[cfg(target_family = "wasm")]
+    {
+        config.client.ac_max_upload_concurrency = 8;
+        config.client.ac_max_download_concurrency = 8;
+    }
+
+    if let Some(url) = proxy_url {
+        config = config.with_config("client.proxy_url", url).map_err(|e| {
+            HFError::InvalidParameter(format!(
+                "the linked hf-xet cannot route Xet transfers through a proxy (client.proxy_url: {e}); \
+                 either drop HFClientBuilder::proxy_url or link an hf-xet build that supports it"
+            ))
+        })?;
+    }
+    if let Some(timeout) = connect_timeout {
+        config = set_xet_field(config, "client.connect_timeout", timeout)?;
+    }
+    if let Some(timeout) = read_timeout {
+        config = set_xet_field(config, "client.read_timeout", timeout)?;
+    }
+
+    Ok(config)
+}
+
+fn set_xet_field(
+    config: xet::xet_session::XetConfig,
+    path: &str,
+    timeout: Duration,
+) -> HFResult<xet::xet_session::XetConfig> {
+    config
+        .with_config(path, xet_duration_string(timeout))
+        .map_err(|e| HFError::InvalidParameter(format!("the linked hf-xet rejected {path}: {e}")))
 }
 
 impl HFClient {
@@ -521,17 +669,7 @@ impl HFClient {
             return Ok((session.clone(), guard.generation));
         }
 
-        #[cfg(not(target_family = "wasm"))]
-        let builder = xet::xet_session::XetSessionBuilder::new();
-        // Cap transfer concurrency on wasm to avoid exhausting linear memory.
-        #[cfg(target_family = "wasm")]
-        let builder = {
-            let mut config = xet::xet_session::XetConfig::new();
-            config.client.ac_max_upload_concurrency = 8;
-            config.client.ac_max_download_concurrency = 8;
-            xet::xet_session::XetSessionBuilder::new_with_config(config)
-        };
-        let session = builder
+        let session = xet::xet_session::XetSessionBuilder::new_with_config(self.inner.xet_config.clone())
             .build()
             .map_err(|e| HFError::xet(crate::error::XetOperation::Session, e))?;
         guard.session = Some(session.clone());
@@ -601,7 +739,7 @@ mod tests {
     use serial_test::serial;
     use url::Url;
 
-    use super::{HFClientBuilder, append_path_segments, encode_ref, is_relative_location, split_id};
+    use super::{Duration, HFClientBuilder, HFError, append_path_segments, encode_ref, is_relative_location, split_id};
 
     #[test]
     fn append_path_segments_encodes_special_chars() {
@@ -737,6 +875,67 @@ mod tests {
         let client = HFClientBuilder::new().build().unwrap();
         let path_str = client.cache_dir().to_string_lossy();
         assert!(path_str.contains("huggingface") && path_str.ends_with("hub"));
+    }
+
+    // The Xet half of these assertions only holds against an hf-xet build that supports
+    // `client.proxy_url` — see the `[patch.crates-io]` entry in the workspace manifest.
+    #[test]
+    fn test_proxy_url_reaches_xet_config() {
+        let client = HFClientBuilder::new().proxy_url("http://127.0.0.1:8888").build().unwrap();
+        assert_eq!(client.inner.xet_config.get("client.proxy_url").unwrap(), "http://127.0.0.1:8888");
+    }
+
+    #[test]
+    fn test_proxy_url_still_reaches_xet_config_with_prebuilt_client() {
+        let client = HFClientBuilder::new()
+            .client(reqwest::Client::new())
+            .proxy_url("http://127.0.0.1:8888")
+            .build()
+            .unwrap();
+        assert_eq!(client.inner.xet_config.get("client.proxy_url").unwrap(), "http://127.0.0.1:8888");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_unparseable_proxy_url_fails_build() {
+        let err = HFClientBuilder::new().proxy_url("http://[::1").build().unwrap_err();
+        assert!(matches!(err, HFError::InvalidParameter(_)), "unexpected error: {err:?}");
+    }
+
+    #[test]
+    fn test_timeouts_reach_xet_config() {
+        let client = HFClientBuilder::new()
+            .connect_timeout(Duration::from_secs(15))
+            .read_timeout(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        assert_eq!(client.inner.xet_config.get("client.connect_timeout").unwrap(), "15s");
+        assert_eq!(client.inner.xet_config.get("client.read_timeout").unwrap(), "60s");
+    }
+
+    #[test]
+    fn test_unset_timeouts_leave_xet_defaults() {
+        let client = HFClientBuilder::new().build().unwrap();
+        let defaults = xet::xet_session::XetConfig::new();
+        for field in ["client.connect_timeout", "client.read_timeout"] {
+            assert_eq!(client.inner.xet_config.get(field).unwrap(), defaults.get(field).unwrap());
+        }
+    }
+
+    #[test]
+    fn test_sub_millisecond_timeout_survives_the_round_trip() {
+        let client = HFClientBuilder::new()
+            .connect_timeout(Duration::from_micros(1500))
+            .build()
+            .unwrap();
+        assert_eq!(client.inner.xet_config.get("client.connect_timeout").unwrap(), "1500us");
+    }
+
+    #[test]
+    fn test_xet_session_built_from_client_config() {
+        let client = HFClientBuilder::new().read_timeout(Duration::from_secs(42)).build().unwrap();
+        let (_session, _gen) = client.xet_session().unwrap();
+        assert_eq!(client.inner.xet_config.get("client.read_timeout").unwrap(), "42s");
     }
 
     #[test]
