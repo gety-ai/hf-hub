@@ -947,6 +947,47 @@ mod tests {
         assert_eq!(client.inner.xet_config.get("client.connect_timeout").unwrap(), "15s");
     }
 
+    /// The timeouts must reach the clients hf-hub builds itself, not just `XetConfig`. A server
+    /// that accepts the connection and then never answers has to be cut off by `read_timeout`
+    /// instead of hanging — exercised through the no-redirect client, the path a caller cannot
+    /// reach with [`HFClientBuilder::client`].
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn test_read_timeout_stops_a_stalled_no_redirect_request() {
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept, read the request, then answer nothing until the client gives up and closes.
+        let server = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 1024];
+            while matches!(stream.read(&mut buf), Ok(n) if n > 0) {}
+        });
+
+        let client = HFClientBuilder::new()
+            .endpoint(format!("http://{addr}"))
+            .read_timeout(Duration::from_millis(200))
+            .retry_max_attempts(1)
+            .build()
+            .unwrap();
+
+        let started = std::time::Instant::now();
+        let result = client
+            .head_file_metadata_with_redirects(
+                &format!("http://{addr}/owner/repo/resolve/main/config.json"),
+                reqwest::header::HeaderMap::new(),
+            )
+            .await;
+
+        assert!(result.is_err(), "a stalled response should time out, got {result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5), "timed out too late: {:?}", started.elapsed());
+        server.join().unwrap();
+    }
+
     #[test]
     fn test_unset_timeouts_leave_xet_defaults() {
         let client = HFClientBuilder::new().build().unwrap();
