@@ -122,6 +122,24 @@ async fn stop_progress_poller(poller: Option<AbortOnDropHandle<()>>) {
     }
 }
 
+/// Drains stream-upload tasks, keyed by their index in the caller's input.
+///
+/// Takes the [`JoinSet`](tokio::task::JoinSet) by value so an early return
+/// drops it, which aborts every task that has not finished. A bare
+/// `Vec<JoinHandle<_>>` would instead detach them, leaving writers running
+/// against an upload commit the caller has already given up on.
+#[cfg(not(target_family = "wasm"))]
+async fn collect_stream_tasks(
+    mut stream_tasks: tokio::task::JoinSet<HFResult<(usize, XetFileInfo)>>,
+) -> HFResult<HashMap<usize, XetFileInfo>> {
+    let mut stream_xet_infos = HashMap::with_capacity(stream_tasks.len());
+    while let Some(joined) = stream_tasks.join_next().await {
+        let (index, info) = joined.map_err(|e| HFError::Other(format!("xet stream upload task panicked: {e}")))??;
+        stream_xet_infos.insert(index, info);
+    }
+    Ok(stream_xet_infos)
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct TrackedDownload {
     pub handle: XetFileDownload,
@@ -295,9 +313,10 @@ async fn xet_upload_inner(
     // whether the final XetFileInfo comes from `results.uploads.get(task_id)`
     // (File/Bytes — queued through xet's task pipeline) or from a stream
     // task's `finish()` metadata (Stream — written incrementally by a spawned
-    // task here). `stream_tasks` collects those write+finish join handles so
-    // we can await them before the final `commit.commit()` (which would
-    // otherwise hang waiting on the stream cleaners).
+    // task here). `stream_tasks` owns those write+finish tasks so we can await
+    // them before the final `commit.commit()` (which would otherwise hang
+    // waiting on the stream cleaners), and so dropping it aborts any that are
+    // still running when we bail out early.
     enum TaskKey {
         Id(xet::xet_session::UniqueId),
         Stream,
@@ -305,7 +324,7 @@ async fn xet_upload_inner(
     let mut task_id_or_stream: Vec<TaskKey> = Vec::with_capacity(files.len());
     let mut handles: Vec<NativeAnyHandle> = Vec::with_capacity(files.len());
     let mut item_name_to_target_path: HashMap<String, String> = HashMap::with_capacity(files.len());
-    let mut stream_tasks: Vec<(usize, tokio::task::JoinHandle<HFResult<XetFileInfo>>)> = Vec::new();
+    let mut stream_tasks: tokio::task::JoinSet<HFResult<(usize, XetFileInfo)>> = tokio::task::JoinSet::new();
 
     for (i, (target_path, source)) in files.iter().enumerate() {
         tracing::info!(path = target_path.as_str(), "queuing xet upload");
@@ -352,23 +371,20 @@ async fn xet_upload_inner(
                     .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
                 let stream_handle_for_task = stream_handle.clone();
                 let source_for_task = s.clone();
-                stream_tasks.push((
-                    i,
-                    tokio::spawn(async move {
-                        let mut byte_stream = source_for_task.open();
-                        while let Some(chunk) = futures::StreamExt::next(&mut byte_stream).await {
-                            stream_handle_for_task
-                                .write(chunk?)
-                                .await
-                                .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-                        }
-                        let meta = stream_handle_for_task
-                            .finish()
+                stream_tasks.spawn(async move {
+                    let mut byte_stream = source_for_task.open();
+                    while let Some(chunk) = futures::StreamExt::next(&mut byte_stream).await {
+                        stream_handle_for_task
+                            .write(chunk?)
                             .await
                             .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-                        Ok::<_, HFError>(meta.xet_info)
-                    }),
-                ));
+                    }
+                    let meta = stream_handle_for_task
+                        .finish()
+                        .await
+                        .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
+                    Ok::<_, HFError>((i, meta.xet_info))
+                });
                 task_id_or_stream.push(TaskKey::Stream);
                 handles.push(NativeAnyHandle::Stream(stream_handle));
             },
@@ -424,13 +440,7 @@ async fn xet_upload_inner(
     // — otherwise the commit waits indefinitely on the in-flight cleaners.
     // For File/Bytes, the tasks are already queued in xet's runtime and run
     // concurrently with these awaits and with the polling closure above.
-    let mut stream_xet_infos: HashMap<usize, XetFileInfo> = HashMap::with_capacity(stream_tasks.len());
-    for (i, jh) in stream_tasks {
-        let info = jh
-            .await
-            .map_err(|e| HFError::Other(format!("xet stream upload task panicked: {e}")))??;
-        stream_xet_infos.insert(i, info);
-    }
+    let mut stream_xet_infos = collect_stream_tasks(stream_tasks).await?;
 
     let result = commit.commit().await.map_err(|e| HFError::xet(XetOperation::Upload, e));
     stop_progress_poller(poll_handle).await;
@@ -1200,6 +1210,38 @@ mod tests {
             assert!(after_cancel > 0, "poller should emit while the transfer runs");
             advance_periods(5).await;
             assert_eq!(handler.count(), after_cancel, "cancelling the transfer must reclaim the poller");
+        }
+
+        /// A failing stream upload must take its still-running siblings with it;
+        /// the previous `Vec<JoinHandle<_>>` detached them instead.
+        #[tokio::test(flavor = "current_thread")]
+        async fn stream_task_failure_aborts_remaining_tasks() {
+            let started = Arc::new(tokio::sync::Notify::new());
+            // Resolves — as `Err(RecvError)` — the moment the sender is dropped,
+            // which for a task that never completes means it was aborted.
+            let (alive_tx, alive_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut stream_tasks: tokio::task::JoinSet<HFResult<(usize, XetFileInfo)>> = tokio::task::JoinSet::new();
+
+            let notify = Arc::clone(&started);
+            stream_tasks.spawn(async move {
+                let _alive_tx = alive_tx;
+                notify.notify_one();
+                std::future::pending::<HFResult<(usize, XetFileInfo)>>().await
+            });
+
+            let notify = Arc::clone(&started);
+            stream_tasks.spawn(async move {
+                notify.notified().await;
+                Err(HFError::Other("stream upload failed".to_string()))
+            });
+
+            let err = collect_stream_tasks(stream_tasks).await.unwrap_err();
+            assert!(err.to_string().contains("stream upload failed"), "unexpected error: {err}");
+
+            tokio::time::timeout(Duration::from_secs(5), alive_rx)
+                .await
+                .expect("the unfinished stream task should have been aborted")
+                .expect_err("the task never resolves, so the sender can only settle by being dropped");
         }
     }
 
