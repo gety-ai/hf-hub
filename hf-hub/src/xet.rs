@@ -16,6 +16,8 @@ use std::{
 };
 
 use serde::Deserialize;
+#[cfg(not(target_family = "wasm"))]
+use tokio_util::task::AbortOnDropHandle;
 #[cfg(test)]
 use xet::error::XetError;
 use xet::xet_session::XetFileInfo;
@@ -101,6 +103,25 @@ fn is_session_poisoned(err: &XetError) -> bool {
     )
 }
 
+/// Stops a background progress poller and waits for it to unwind.
+///
+/// The [`AbortOnDropHandle`] already covers `?` returns and outer-future
+/// cancellation, but `abort` is asynchronous: a poller can be inside
+/// `ProgressHandler::on_progress` at the moment it is aborted and would then
+/// emit one stale event *after* the caller believes the transfer settled.
+/// Awaiting here keeps the terminal `Complete` events last on the normal path.
+///
+/// This joins the poller, so it relies on the `ProgressHandler` "Never block"
+/// contract documented in [`crate::progress`]; a handler that violates it delays
+/// the transfer's return by however long its final `on_progress` call takes.
+#[cfg(not(target_family = "wasm"))]
+async fn stop_progress_poller(poller: Option<AbortOnDropHandle<()>>) {
+    if let Some(poller) = poller {
+        poller.abort();
+        let _ = poller.await;
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 pub(crate) struct TrackedDownload {
     pub handle: XetFileDownload,
@@ -131,10 +152,10 @@ fn spawn_download_progress_poller(
     progress: &Option<Progress>,
     group: &xet::xet_session::XetFileDownloadGroup,
     tracked: Arc<Vec<TrackedDownload>>,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<AbortOnDropHandle<()>> {
     let handler = progress.as_ref()?.clone();
     let group = group.clone();
-    Some(tokio::spawn(async move {
+    Some(AbortOnDropHandle::new(tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 
@@ -193,7 +214,7 @@ fn spawn_download_progress_poller(
                 handler.emit(DownloadEvent::Progress { files });
             }
         }
-    }))
+    })))
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -363,7 +384,7 @@ async fn xet_upload_inner(
         let commit = commit.clone();
         let poll_handles = Arc::clone(&shared_handles);
         let poll_name_map = Arc::clone(&shared_name_map);
-        tokio::spawn(async move {
+        AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 let report = commit.progress();
@@ -397,7 +418,7 @@ async fn xet_upload_inner(
                     files: file_progress,
                 });
             }
-        })
+        }))
     });
     // For streams, we need each `finish()` to land before `commit.commit()`
     // — otherwise the commit waits indefinitely on the in-flight cleaners.
@@ -411,10 +432,9 @@ async fn xet_upload_inner(
         stream_xet_infos.insert(i, info);
     }
 
-    let results = commit.commit().await.map_err(|e| HFError::xet(XetOperation::Upload, e))?;
-    if let Some(h) = poll_handle {
-        h.abort();
-    }
+    let result = commit.commit().await.map_err(|e| HFError::xet(XetOperation::Upload, e));
+    stop_progress_poller(poll_handle).await;
+    let results = result?;
     tracing::info!("xet upload commit complete");
 
     let final_files: Vec<FileProgress> = files
@@ -618,9 +638,7 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        if let Some(h) = poll_handle {
-            h.abort();
-        }
+        stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
         emit_remaining_completes(progress, &tracked);
 
@@ -688,9 +706,7 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        if let Some(h) = poll_handle {
-            h.abort();
-        }
+        stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
         emit_remaining_completes(progress, &tracked);
 
@@ -767,9 +783,7 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        if let Some(h) = poll_handle {
-            h.abort();
-        }
+        stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
         emit_remaining_completes(progress, &tracked);
 
@@ -901,9 +915,7 @@ impl crate::buckets::HFBucket {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
-        if let Some(h) = poll_handle {
-            h.abort();
-        }
+        stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
         emit_remaining_completes(progress, &tracked);
 
@@ -1051,6 +1063,145 @@ mod tests {
     use xet::error::XetError;
 
     use super::*;
+
+    /// Regression tests for cancellation hygiene: the background helpers a
+    /// transfer spawns must not outlive the transfer future, on any exit path.
+    ///
+    /// A real `XetFileDownloadGroup` needs a CAS endpoint, so these exercise the
+    /// ownership primitives through the same shapes the transfer paths use.
+    #[cfg(not(target_family = "wasm"))]
+    mod cancellation {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Duration;
+
+        use super::*;
+        use crate::progress::{ProgressEvent, ProgressHandler};
+
+        /// Poll period of the real pollers in this module.
+        const POLL_PERIOD: Duration = Duration::from_millis(100);
+
+        #[derive(Default)]
+        struct CountingHandler {
+            events: AtomicUsize,
+        }
+
+        impl ProgressHandler for CountingHandler {
+            fn on_progress(&self, _event: &ProgressEvent) {
+                self.events.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        impl CountingHandler {
+            fn count(&self) -> usize {
+                self.events.load(Ordering::Relaxed)
+            }
+        }
+
+        /// Same shape as the real pollers: an unconditional loop with no exit
+        /// condition, emitting into the caller's handler once per period.
+        fn spawn_counting_poller(progress: Progress) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(POLL_PERIOD).await;
+                    progress.emit(DownloadEvent::AggregateProgress {
+                        bytes_completed: 1,
+                        total_bytes: 1,
+                        bytes_per_sec: None,
+                    });
+                }
+            })
+        }
+
+        /// Advances paused time by `periods` poll periods, letting the poller run.
+        async fn advance_periods(periods: u32) {
+            for _ in 0..periods {
+                tokio::task::yield_now().await;
+                tokio::time::advance(POLL_PERIOD).await;
+                tokio::task::yield_now().await;
+            }
+        }
+
+        /// The download shape: the poller stays alive across the terminal await,
+        /// then is stopped before the caller emits its final events.
+        async fn transfer_with_poller<T>(
+            poller: Option<AbortOnDropHandle<()>>,
+            fut: impl std::future::Future<Output = T>,
+        ) -> T {
+            let output = fut.await;
+            stop_progress_poller(poller).await;
+            output
+        }
+
+        /// The upload shape: `?` on the transfer result jumps over the explicit
+        /// stop, so only the guard's `Drop` can reclaim the poller.
+        async fn failing_transfer_with_poller(poller: Option<AbortOnDropHandle<()>>) -> HFResult<()> {
+            let result: HFResult<()> = Err(HFError::Other("commit failed".to_string()));
+            result?;
+            stop_progress_poller(poller).await;
+            Ok(())
+        }
+
+        /// The premise of the whole fix: a bare `JoinHandle` detaches on drop, so
+        /// a poller owned that way survives its transfer. `AbortOnDropHandle` is
+        /// what turns that drop into an abort.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn bare_join_handle_detaches_but_abort_on_drop_handle_stops() {
+            let handler = Arc::new(CountingHandler::default());
+            let detached = spawn_counting_poller(Arc::clone(&handler).into());
+            advance_periods(2).await;
+            let before_drop = handler.count();
+            assert!(before_drop > 0, "poller should emit while its handle is alive");
+            drop(detached);
+            advance_periods(3).await;
+            assert!(handler.count() > before_drop, "a dropped JoinHandle detaches rather than aborting");
+
+            let handler = Arc::new(CountingHandler::default());
+            let owned = AbortOnDropHandle::new(spawn_counting_poller(Arc::clone(&handler).into()));
+            advance_periods(2).await;
+            let before_drop = handler.count();
+            assert!(before_drop > 0, "poller should emit while its guard is alive");
+            drop(owned);
+            advance_periods(3).await;
+            assert_eq!(handler.count(), before_drop, "dropping the guard must abort the poller");
+        }
+
+        /// Upload path: the poller must not survive a `?` on the commit result.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn progress_poller_stops_on_error_return() {
+            let handler = Arc::new(CountingHandler::default());
+            let poller = Some(AbortOnDropHandle::new(spawn_counting_poller(Arc::clone(&handler).into())));
+            let transfer = failing_transfer_with_poller(poller);
+            tokio::pin!(transfer);
+
+            advance_periods(2).await;
+            assert!(handler.count() > 0, "poller should emit while the transfer runs");
+
+            assert!(transfer.await.is_err());
+            let after_return = handler.count();
+            advance_periods(5).await;
+            assert_eq!(handler.count(), after_return, "an early return must reclaim the poller");
+        }
+
+        /// Download path: a caller that gives up while the transfer future is
+        /// pending — a watchdog, a timeout, a losing `select!` branch — drops it
+        /// without ever reaching the explicit stop.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        async fn progress_poller_stops_when_transfer_future_is_cancelled() {
+            let handler = Arc::new(CountingHandler::default());
+            let poller = Some(AbortOnDropHandle::new(spawn_counting_poller(Arc::clone(&handler).into())));
+            let transfer = transfer_with_poller(poller, std::future::pending::<()>());
+
+            tokio::select! {
+                _ = transfer => unreachable!("the transfer future never resolves"),
+                _ = tokio::time::sleep(POLL_PERIOD * 3) => {},
+            }
+
+            let after_cancel = handler.count();
+            assert!(after_cancel > 0, "poller should emit while the transfer runs");
+            advance_periods(5).await;
+            assert_eq!(handler.count(), after_cancel, "cancelling the transfer must reclaim the poller");
+        }
+    }
 
     #[test]
     fn test_session_poisoned_positive() {
