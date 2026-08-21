@@ -18,11 +18,16 @@ use std::{
 use serde::Deserialize;
 #[cfg(not(target_family = "wasm"))]
 use tokio_util::task::AbortOnDropHandle;
-#[cfg(test)]
+// Native code needs `XetError` for the transfer-abort guard below; on wasm only
+// the test-only `is_session_poisoned` matches on it.
+#[cfg(any(test, not(target_family = "wasm")))]
 use xet::error::XetError;
 use xet::xet_session::XetFileInfo;
 #[cfg(not(target_family = "wasm"))]
-use xet::xet_session::{Sha256Policy, XetFileDownload, XetFileMetadata, XetFileUpload, XetStreamUpload};
+use xet::xet_session::{
+    Sha256Policy, XetFileDownload, XetFileDownloadGroup, XetFileMetadata, XetFileUpload, XetStreamUpload,
+    XetUploadCommit,
+};
 
 use crate::client::HFClient;
 use crate::error::{HFError, HFResult, XetOperation};
@@ -138,6 +143,77 @@ async fn collect_stream_tasks(
         stream_xet_infos.insert(index, info);
     }
     Ok(stream_xet_infos)
+}
+
+/// A xet transfer that can be cancelled from a `&self` handle.
+#[cfg(not(target_family = "wasm"))]
+trait AbortXetTransfer {
+    /// Transfer kind, used only as a tracing field.
+    const KIND: &'static str;
+
+    fn abort_transfer(&self) -> Result<(), XetError>;
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl AbortXetTransfer for XetFileDownloadGroup {
+    const KIND: &'static str = "download group";
+
+    fn abort_transfer(&self) -> Result<(), XetError> {
+        XetFileDownloadGroup::abort(self)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl AbortXetTransfer for XetUploadCommit {
+    const KIND: &'static str = "upload commit";
+
+    fn abort_transfer(&self) -> Result<(), XetError> {
+        XetUploadCommit::abort(self)
+    }
+}
+
+/// Aborts an in-flight xet transfer unless it completed successfully.
+///
+/// Neither `XetFileDownloadGroup` nor `XetUploadCommit` cancels on drop: their
+/// per-file tasks live in xet's own runtime behind bare join handles, so an
+/// abandoned attempt keeps transferring. For cache and batch downloads that is
+/// actively harmful rather than merely wasteful — xet opens its destination with
+/// `truncate(true)`, and the `.incomplete` names are derived from the blob path,
+/// so a straggler rewrites the very file the caller's retry is filling in.
+///
+/// The guard is armed at construction and [disarmed](Self::disarm) only once the
+/// transfer has succeeded. On the download side `finish` drains every handle
+/// either way, so a failure-path abort is a no-op; on the upload side
+/// `commit` can return early with file uploads still queued, so it is not.
+#[cfg(not(target_family = "wasm"))]
+struct XetTransferGuard<T: AbortXetTransfer> {
+    transfer: Option<T>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T: AbortXetTransfer> XetTransferGuard<T> {
+    fn new(transfer: T) -> Self {
+        Self {
+            transfer: Some(transfer),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.transfer.take();
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T: AbortXetTransfer> Drop for XetTransferGuard<T> {
+    fn drop(&mut self) {
+        // Swallow the abort error: we are either already returning one or
+        // unwinding, and neither is improved by displacing the original cause.
+        if let Some(transfer) = self.transfer.take()
+            && let Err(e) = transfer.abort_transfer()
+        {
+            tracing::debug!(error = %e, transfer_kind = T::KIND, "failed to abort xet transfer during cleanup");
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -307,6 +383,9 @@ async fn xet_upload_inner(
     .build()
     .await
     .map_err(|e| HFError::xet(XetOperation::Upload, e))?;
+    // Armed from here so a failure while queueing files, or a caller that drops
+    // this future, cancels the uploads xet has already started in the background.
+    let mut transfer_guard = XetTransferGuard::new(commit.clone());
     tracing::info!("xet upload commit built, queuing file uploads");
 
     // Each file gets a handle; `task_id_or_stream` records, *in input order*,
@@ -443,6 +522,14 @@ async fn xet_upload_inner(
     let mut stream_xet_infos = collect_stream_tasks(stream_tasks).await?;
 
     let result = commit.commit().await.map_err(|e| HFError::xet(XetOperation::Upload, e));
+    // Only success disarms: `commit` can return early with file uploads still
+    // queued (an unfinished stream short-circuits before they are drained), so
+    // on failure the guard has to survive the `?` below. Disarming here rather
+    // than after it also keeps a cancellation during the next await from
+    // aborting a commit that already landed.
+    if result.is_ok() {
+        transfer_guard.disarm();
+    }
     stop_progress_poller(poll_handle).await;
     let results = result?;
     tracing::info!("xet upload commit complete");
@@ -631,6 +718,9 @@ impl<T: RepoType> HFRepository<T> {
         .build()
         .await
         .map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        // Armed from here so an early return below, or a caller that drops this
+        // future, cancels the transfers xet has already started in the background.
+        let mut transfer_guard = XetTransferGuard::new(group.clone());
 
         let file_info = XetFileInfo::new(file_hash, file_size);
 
@@ -648,6 +738,12 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
+        // Disarmed before the await below so a caller that cancels *during* it
+        // cannot abort a transfer that already succeeded. A failure stays armed:
+        // `finish` drains either way, so the abort is then a harmless no-op.
+        if result.is_ok() {
+            transfer_guard.disarm();
+        }
         stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
         emit_remaining_completes(progress, &tracked);
@@ -699,6 +795,9 @@ impl<T: RepoType> HFRepository<T> {
         .build()
         .await
         .map_err(|e| HFError::xet(XetOperation::Download, e))?;
+        // Armed from here so an early return below, or a caller that drops this
+        // future, cancels the transfers xet has already started in the background.
+        let mut transfer_guard = XetTransferGuard::new(group.clone());
 
         let file_info = XetFileInfo::new(file_hash.to_string(), file_size);
 
@@ -716,6 +815,12 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
+        // Disarmed before the await below so a caller that cancels *during* it
+        // cannot abort a transfer that already succeeded. A failure stays armed:
+        // `finish` drains either way, so the abort is then a harmless no-op.
+        if result.is_ok() {
+            transfer_guard.disarm();
+        }
         stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::Download, e))?;
         emit_remaining_completes(progress, &tracked);
@@ -763,6 +868,9 @@ impl<T: RepoType> HFRepository<T> {
         .build()
         .await
         .map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
+        // Armed from here so an early return below, or a caller that drops this
+        // future, cancels the transfers xet has already started in the background.
+        let mut transfer_guard = XetTransferGuard::new(group.clone());
 
         let mut tracked_vec = Vec::with_capacity(files.len());
         let mut incomplete_paths = Vec::with_capacity(files.len());
@@ -793,6 +901,12 @@ impl<T: RepoType> HFRepository<T> {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
+        // Disarmed before the await below so a caller that cancels *during* it
+        // cannot abort a transfer that already succeeded. A failure stays armed:
+        // `finish` drains either way, so the abort is then a harmless no-op.
+        if result.is_ok() {
+            transfer_guard.disarm();
+        }
         stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::BatchDownload, e))?;
         emit_remaining_completes(progress, &tracked);
@@ -895,6 +1009,9 @@ impl crate::buckets::HFBucket {
         .build()
         .await
         .map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
+        // Armed from here so an early return below, or a caller that drops this
+        // future, cancels the transfers xet has already started in the background.
+        let mut transfer_guard = XetTransferGuard::new(group.clone());
 
         let mut tracked_vec = Vec::with_capacity(files.len());
         let mut incomplete_paths = Vec::with_capacity(files.len());
@@ -925,6 +1042,12 @@ impl crate::buckets::HFBucket {
         let poll_handle = spawn_download_progress_poller(progress, &group, Arc::clone(&tracked));
 
         let result = group.finish().await;
+        // Disarmed before the await below so a caller that cancels *during* it
+        // cannot abort a transfer that already succeeded. A failure stays armed:
+        // `finish` drains either way, so the abort is then a harmless no-op.
+        if result.is_ok() {
+            transfer_guard.disarm();
+        }
         stop_progress_poller(poll_handle).await;
         result.map_err(|e| HFError::xet(XetOperation::BucketBatchDownload, e))?;
         emit_remaining_completes(progress, &tracked);
@@ -1078,7 +1201,8 @@ mod tests {
     /// transfer spawns must not outlive the transfer future, on any exit path.
     ///
     /// A real `XetFileDownloadGroup` needs a CAS endpoint, so these exercise the
-    /// ownership primitives through the same shapes the transfer paths use.
+    /// ownership primitives (`AbortOnDropHandle`, `JoinSet`, `XetTransferGuard`)
+    /// through the same shapes the transfer paths use.
     #[cfg(not(target_family = "wasm"))]
     mod cancellation {
         use std::sync::atomic::AtomicUsize;
@@ -1104,6 +1228,19 @@ mod tests {
         impl CountingHandler {
             fn count(&self) -> usize {
                 self.events.load(Ordering::Relaxed)
+            }
+        }
+
+        struct MockTransfer {
+            aborted: Arc<AtomicBool>,
+        }
+
+        impl AbortXetTransfer for MockTransfer {
+            const KIND: &'static str = "mock transfer";
+
+            fn abort_transfer(&self) -> Result<(), XetError> {
+                self.aborted.store(true, Ordering::SeqCst);
+                Ok(())
             }
         }
 
@@ -1210,6 +1347,26 @@ mod tests {
             assert!(after_cancel > 0, "poller should emit while the transfer runs");
             advance_periods(5).await;
             assert_eq!(handler.count(), after_cancel, "cancelling the transfer must reclaim the poller");
+        }
+
+        #[test]
+        fn armed_transfer_guard_aborts_on_drop() {
+            let aborted = Arc::new(AtomicBool::new(false));
+            drop(XetTransferGuard::new(MockTransfer {
+                aborted: Arc::clone(&aborted),
+            }));
+            assert!(aborted.load(Ordering::SeqCst));
+        }
+
+        #[test]
+        fn disarmed_transfer_guard_does_not_abort_on_drop() {
+            let aborted = Arc::new(AtomicBool::new(false));
+            let mut guard = XetTransferGuard::new(MockTransfer {
+                aborted: Arc::clone(&aborted),
+            });
+            guard.disarm();
+            drop(guard);
+            assert!(!aborted.load(Ordering::SeqCst));
         }
 
         /// A failing stream upload must take its still-running siblings with it;
