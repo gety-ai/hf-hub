@@ -228,6 +228,34 @@ let client = HFClient::builder()
 
 The `hfrs` CLI continues to support its existing environment-based configuration.
 
+## Timeouts
+
+```rust,no_run
+use std::time::Duration;
+use hf_hub::HFClient;
+
+let client = HFClient::builder()
+    .connect_timeout(Duration::from_secs(15))
+    .read_timeout(Duration::from_secs(60))
+    .build()?;
+# Ok::<(), hf_hub::HFError>(())
+```
+
+`connect_timeout` bounds connection setup; `read_timeout` bounds the gap *between* reads once a
+response is streaming, so a slow but progressing download is never cut off — only a stalled one
+is. There is deliberately no total-request timeout: a large file download is expected to run for
+as long as it takes.
+
+Both apply to every HTTP path hf-hub owns — Hub API calls, file transfers, and the internal
+no-redirect client that resolves file metadata — and to Xet CAS transfers, where they replace the
+`hf-xet` defaults (60s and 300s) that `HF_XET_CLIENT_CONNECT_TIMEOUT` and
+`HF_XET_CLIENT_READ_TIMEOUT` otherwise control. Xet shard uploads stay exempt from `read_timeout`
+on the Xet side: server-side processing there scales with the file count.
+
+Neither is applied to a client supplied via `HFClientBuilder::client()` — configure that one
+yourself — and both are ignored for hf-hub's own requests on WebAssembly targets, where the
+browser owns request routing.
+
 ## Error Handling
 
 All fallible operations return `Result<T, HFError>`. The `HFError` enum provides structured variants for common failure modes:
